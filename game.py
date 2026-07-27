@@ -1,106 +1,112 @@
 """
-Cat Game — A chill little cat collecting fish in procedural mazes.
+Cat Game — A quiet monochrome cat collecting fish in procedural mazes.
+
 Run with: python game.py              (play + record)
           python game.py --ai          (AI plays using trained model)
           python game.py --no-record   (play without recording)
+
+Visual direction: warm paper, monochrome ink, ordered halftone dots.
 """
 
-import pygame
-import numpy as np
+import math
+import os
 import random
 import sys
-import os
-import time
-from collections import deque
+
+import numpy as np
+import pygame
+
 
 # ---------------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------------
-GRID_W, GRID_H = 15, 15          # maze size in cells
-CELL_SIZE = 40                     # pixels per cell
-WINDOW_W = GRID_W * CELL_SIZE     # 600px
-WINDOW_H = GRID_H * CELL_SIZE     # 600px
-CAPTURE_SIZE = 84                  # downscaled frame size for model input
-FPS = 10                           # game speed (10 = nice for recording)
-NUM_FISH = 5                       # fish per level
-MOVE_COOLDOWN = 150                # ms between moves (prevents key repeat spam)
+GRID_W, GRID_H = 15, 15
+CELL_SIZE = 40
+WINDOW_W = GRID_W * CELL_SIZE
+WINDOW_H = GRID_H * CELL_SIZE
+CAPTURE_SIZE = 84
+FPS = 10
+NUM_FISH = 5
+MOVE_COOLDOWN = 150
 
-# COLORS (pastel / cute palette)
-COLOR_BG        = (45, 42, 56)      # dark purple-gray floor
-COLOR_WALL      = (72, 68, 90)      # slightly lighter walls
-COLOR_CAT       = (255, 183, 77)    # warm orange cat
-COLOR_CAT_EAR   = (230, 155, 50)    # darker ear
-COLOR_CAT_EYE   = (50, 40, 60)      # dark eyes
-COLOR_FISH      = (129, 212, 250)   # light blue fish
-COLOR_FISH_ALT  = (100, 230, 180)   # teal fish variant
-COLOR_EXIT      = (178, 255, 140)   # soft green exit
-COLOR_EXIT_GLOW = (140, 220, 100)   # exit border glow
-COLOR_SCORE_BG  = (35, 32, 46)      # HUD background
-COLOR_TEXT       = (220, 215, 230)   # HUD text
+# Warm monochrome print palette. Avoid pure white and pure black so the game
+# feels like ink printed on slightly aged paper.
+COLOR_PAPER = (244, 241, 230)
+COLOR_PAPER_DEEP = (232, 228, 214)
+COLOR_INK = (39, 39, 35)
+COLOR_INK_MID = (103, 101, 92)
+COLOR_INK_FAINT = (184, 180, 166)
+COLOR_INK_GHOST = (218, 214, 201)
+COLOR_PANEL = (248, 245, 235)
 
-# ACTIONS
-ACTION_UP    = 0
-ACTION_DOWN  = 1
-ACTION_LEFT  = 2
+BAYER_4X4 = (
+    (0, 8, 2, 10),
+    (12, 4, 14, 6),
+    (3, 11, 1, 9),
+    (15, 7, 13, 5),
+)
+
+ACTION_UP = 0
+ACTION_DOWN = 1
+ACTION_LEFT = 2
 ACTION_RIGHT = 3
 ACTION_NAMES = ["up", "down", "left", "right"]
-NUM_ACTIONS  = 4
+NUM_ACTIONS = 4
+
+_FONT_CACHE = {}
+
 
 # ---------------------------------------------------------------------------
-# MAZE GENERATOR  (recursive backtracking)
+# MAZE GENERATOR
 # ---------------------------------------------------------------------------
 def generate_maze(w, h):
-    """Returns a 2D grid: True = passage, False = wall."""
-    # Start with everything as walls
+    """Return a GRID_W x GRID_H grid where True is a passage."""
     maze = [[False] * (2 * w + 1) for _ in range(2 * h + 1)]
-    
+
     def carve(cx, cy):
         maze[2 * cy + 1][2 * cx + 1] = True
-        dirs = [(0, -1), (0, 1), (-1, 0), (1, 0)]
-        random.shuffle(dirs)
-        for dx, dy in dirs:
+        directions = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+        random.shuffle(directions)
+
+        for dx, dy in directions:
             nx, ny = cx + dx, cy + dy
             if 0 <= nx < w and 0 <= ny < h and not maze[2 * ny + 1][2 * nx + 1]:
                 maze[2 * cy + 1 + dy][2 * cx + 1 + dx] = True
                 carve(nx, ny)
-    
+
     carve(0, 0)
-    
-    # Map to GRID_W x GRID_H grid
-    # We'll use a simpler approach: scale the maze to fit our grid
+
     grid = [[False] * GRID_W for _ in range(GRID_H)]
-    mh = len(maze)
-    mw = len(maze[0])
+    maze_height = len(maze)
+    maze_width = len(maze[0])
+
     for y in range(GRID_H):
         for x in range(GRID_W):
-            my = int(y * mh / GRID_H)
-            mx = int(x * mw / GRID_W)
-            grid[y][x] = maze[my][mx]
-    
-    # Ensure borders are walls
+            maze_y = int(y * maze_height / GRID_H)
+            maze_x = int(x * maze_width / GRID_W)
+            grid[y][x] = maze[maze_y][maze_x]
+
     for x in range(GRID_W):
         grid[0][x] = False
         grid[GRID_H - 1][x] = False
+
     for y in range(GRID_H):
         grid[y][0] = False
         grid[y][GRID_W - 1] = False
-    
-    # Ensure start area is open
+
     grid[1][1] = True
     grid[1][2] = True
     grid[2][1] = True
-    
     return grid
 
 
 def find_open_cells(grid):
-    """Return list of (x, y) that are passages."""
-    cells = []
-    for y in range(GRID_H):
-        for x in range(GRID_W):
-            if grid[y][x]:
-                cells.append((x, y))
-    return cells
+    return [
+        (x, y)
+        for y in range(GRID_H)
+        for x in range(GRID_W)
+        if grid[y][x]
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -111,202 +117,420 @@ class CatGame:
         self.level = 0
         self.score = 0
         self.total_fish = 0
+        self.mode_label = "PLAY"
+        self._background_surface = None
         self.new_level()
-    
+
     def new_level(self):
-        """Generate a fresh maze with fish and an exit."""
         self.level += 1
-        
-        # Generate maze
-        maze_w = max(3, GRID_W // 2)
-        maze_h = max(3, GRID_H // 2)
-        self.grid = generate_maze(maze_w, maze_h)
-        
+        maze_width = max(3, GRID_W // 2)
+        maze_height = max(3, GRID_H // 2)
+        self.grid = generate_maze(maze_width, maze_height)
+
         open_cells = find_open_cells(self.grid)
         if len(open_cells) < NUM_FISH + 3:
-            # Fallback: open more cells
             for y in range(1, GRID_H - 1):
                 for x in range(1, GRID_W - 1):
                     if random.random() > 0.3:
                         self.grid[y][x] = True
             open_cells = find_open_cells(self.grid)
-        
+
         random.shuffle(open_cells)
-        
-        # Place cat at first open cell
         self.cat_x, self.cat_y = open_cells[0]
-        
-        # Place exit far from cat
-        open_cells.sort(key=lambda c: abs(c[0] - self.cat_x) + abs(c[1] - self.cat_y), reverse=True)
+
+        open_cells.sort(
+            key=lambda cell: abs(cell[0] - self.cat_x) + abs(cell[1] - self.cat_y),
+            reverse=True,
+        )
         self.exit_x, self.exit_y = open_cells[0]
-        
-        # Place fish in remaining cells (not on cat or exit)
-        fish_candidates = [c for c in open_cells if c != (self.cat_x, self.cat_y) and c != (self.exit_x, self.exit_y)]
+
+        fish_candidates = [
+            cell
+            for cell in open_cells
+            if cell != (self.cat_x, self.cat_y)
+            and cell != (self.exit_x, self.exit_y)
+        ]
         random.shuffle(fish_candidates)
         self.fish = fish_candidates[:NUM_FISH]
-        
-        # Exit is locked until all fish collected
         self.fish_remaining = len(self.fish)
         self.exit_open = False
-    
+        self._background_surface = None
+
     def move_cat(self, action):
-        """Move the cat. Returns: 'fish', 'exit', 'wall', or 'move'."""
         dx, dy = [(0, -1), (0, 1), (-1, 0), (1, 0)][action]
-        nx, ny = self.cat_x + dx, self.cat_y + dy
-        
-        # Check bounds and walls
-        if nx < 0 or nx >= GRID_W or ny < 0 or ny >= GRID_H:
+        next_x, next_y = self.cat_x + dx, self.cat_y + dy
+
+        if next_x < 0 or next_x >= GRID_W or next_y < 0 or next_y >= GRID_H:
             return "wall"
-        if not self.grid[ny][nx]:
+        if not self.grid[next_y][next_x]:
             return "wall"
-        
-        self.cat_x, self.cat_y = nx, ny
-        
-        # Check fish pickup
-        if (nx, ny) in self.fish:
-            self.fish.remove((nx, ny))
+
+        self.cat_x, self.cat_y = next_x, next_y
+
+        if (next_x, next_y) in self.fish:
+            self.fish.remove((next_x, next_y))
             self.fish_remaining -= 1
             self.score += 10
             self.total_fish += 1
             if self.fish_remaining == 0:
                 self.exit_open = True
             return "fish"
-        
-        # Check exit
-        if nx == self.exit_x and ny == self.exit_y and self.exit_open:
+
+        if next_x == self.exit_x and next_y == self.exit_y and self.exit_open:
             self.score += 50
             self.new_level()
             return "exit"
-        
+
         return "move"
 
 
 # ---------------------------------------------------------------------------
-# RENDERING
+# HALFTONE HELPERS
 # ---------------------------------------------------------------------------
-def draw_game(surface, game, frame_count):
-    """Draw the game state to a surface."""
-    surface.fill(COLOR_BG)
-    
-    # Draw walls
+def get_font(size, bold=False):
+    key = (size, bold)
+    if key not in _FONT_CACHE:
+        _FONT_CACHE[key] = pygame.font.SysFont(
+            ["ibmplexmono", "couriernew", "monospace"], size, bold=bold
+        )
+    return _FONT_CACHE[key]
+
+
+def draw_ordered_dots(
+    surface,
+    rect,
+    tone,
+    *,
+    color=COLOR_INK,
+    spacing=5,
+    radius=1,
+    phase=(0, 0),
+):
+    """Draw a stable Bayer ordered-dot pattern inside a rectangle."""
+    if tone <= 0:
+        return
+
+    threshold = max(0.0, min(1.0, tone)) * 16
+    offset_x, offset_y = phase
+    start_x = rect.left + ((offset_x - rect.left) % spacing)
+    start_y = rect.top + ((offset_y - rect.top) % spacing)
+
+    for y in range(start_y, rect.bottom, spacing):
+        for x in range(start_x, rect.right, spacing):
+            matrix_x = (x // spacing) % 4
+            matrix_y = (y // spacing) % 4
+            if BAYER_4X4[matrix_y][matrix_x] < threshold:
+                pygame.draw.circle(surface, color, (x, y), radius)
+
+
+def point_in_ellipse(px, py, rect):
+    radius_x = rect.width / 2
+    radius_y = rect.height / 2
+    if radius_x == 0 or radius_y == 0:
+        return False
+
+    center_x = rect.left + radius_x
+    center_y = rect.top + radius_y
+    return (
+        ((px - center_x) ** 2) / (radius_x ** 2)
+        + ((py - center_y) ** 2) / (radius_y ** 2)
+        <= 1
+    )
+
+
+def draw_ellipse_dots(surface, rect, tone, color=COLOR_INK_MID, spacing=4):
+    threshold = max(0.0, min(1.0, tone)) * 16
+    for y in range(rect.top, rect.bottom, spacing):
+        for x in range(rect.left, rect.right, spacing):
+            matrix_x = (x // spacing) % 4
+            matrix_y = (y // spacing) % 4
+            if (
+                point_in_ellipse(x, y, rect)
+                and BAYER_4X4[matrix_y][matrix_x] < threshold
+            ):
+                pygame.draw.circle(surface, color, (x, y), 1)
+
+
+def draw_dotted_line(surface, color, start, end, spacing=6, radius=1):
+    start_x, start_y = start
+    end_x, end_y = end
+    distance = math.hypot(end_x - start_x, end_y - start_y)
+    if distance == 0:
+        return
+
+    steps = max(1, int(distance / spacing))
+    for step in range(steps + 1):
+        progress = step / steps
+        x = round(start_x + (end_x - start_x) * progress)
+        y = round(start_y + (end_y - start_y) * progress)
+        pygame.draw.circle(surface, color, (x, y), radius)
+
+
+def build_level_background(game):
+    background = pygame.Surface((WINDOW_W, WINDOW_H))
+    background.fill(COLOR_PAPER)
+
+    texture_rect = pygame.Rect(0, WINDOW_H // 2, WINDOW_W, WINDOW_H // 2)
+    draw_ordered_dots(
+        background,
+        texture_rect,
+        0.16,
+        color=COLOR_INK_GHOST,
+        spacing=7,
+        radius=1,
+        phase=(1, 2),
+    )
+
     for y in range(GRID_H):
         for x in range(GRID_W):
-            if not game.grid[y][x]:
-                rect = pygame.Rect(x * CELL_SIZE, y * CELL_SIZE, CELL_SIZE, CELL_SIZE)
-                pygame.draw.rect(surface, COLOR_WALL, rect)
-                # Subtle inner shadow
-                pygame.draw.rect(surface, (60, 56, 78), rect, 1)
-    
-    # Draw exit
-    ex, ey = game.exit_x * CELL_SIZE, game.exit_y * CELL_SIZE
+            if game.grid[y][x]:
+                continue
+
+            cell_rect = pygame.Rect(
+                x * CELL_SIZE,
+                y * CELL_SIZE,
+                CELL_SIZE,
+                CELL_SIZE,
+            )
+            pygame.draw.rect(background, COLOR_PAPER_DEEP, cell_rect)
+
+            vertical_weight = 0.38 + (y / max(1, GRID_H - 1)) * 0.18
+            draw_ordered_dots(
+                background,
+                cell_rect,
+                vertical_weight,
+                color=COLOR_INK_MID,
+                spacing=5,
+                radius=1,
+                phase=(x % 3, y % 3),
+            )
+
+            left_open = x > 0 and game.grid[y][x - 1]
+            right_open = x < GRID_W - 1 and game.grid[y][x + 1]
+            top_open = y > 0 and game.grid[y - 1][x]
+            bottom_open = y < GRID_H - 1 and game.grid[y + 1][x]
+
+            if left_open:
+                draw_dotted_line(background, COLOR_INK, cell_rect.topleft, cell_rect.bottomleft, spacing=4)
+            if right_open:
+                draw_dotted_line(background, COLOR_INK, cell_rect.topright, cell_rect.bottomright, spacing=4)
+            if top_open:
+                draw_dotted_line(background, COLOR_INK, cell_rect.topleft, cell_rect.topright, spacing=4)
+            if bottom_open:
+                draw_dotted_line(background, COLOR_INK, cell_rect.bottomleft, cell_rect.bottomright, spacing=4)
+
+    pygame.draw.rect(background, COLOR_INK, background.get_rect(), 2)
+    return background
+
+
+def draw_exit(surface, game, frame_count):
+    origin_x = game.exit_x * CELL_SIZE
+    origin_y = game.exit_y * CELL_SIZE
+    center_x = origin_x + CELL_SIZE // 2
+    base_y = origin_y + CELL_SIZE - 7
+
+    outer_rect = pygame.Rect(origin_x + 7, origin_y + 5, CELL_SIZE - 14, CELL_SIZE - 11)
+    inner_rect = outer_rect.inflate(-9, -8)
+
     if game.exit_open:
-        # Pulsing glow effect
-        pulse = abs((frame_count % 40) - 20) / 20.0
-        glow_size = int(4 + pulse * 4)
-        glow_rect = pygame.Rect(ex - glow_size, ey - glow_size, 
-                                CELL_SIZE + glow_size * 2, CELL_SIZE + glow_size * 2)
-        s = pygame.Surface((glow_rect.w, glow_rect.h), pygame.SRCALPHA)
-        pygame.draw.rect(s, (*COLOR_EXIT_GLOW, 60), s.get_rect(), border_radius=8)
-        surface.blit(s, glow_rect)
-        pygame.draw.rect(surface, COLOR_EXIT, (ex + 4, ey + 4, CELL_SIZE - 8, CELL_SIZE - 8), border_radius=6)
+        pulse = 0.30 + 0.18 * (1 + math.sin(frame_count * 0.22)) / 2
+        draw_ordered_dots(
+            surface,
+            outer_rect.inflate(14, 14),
+            pulse,
+            color=COLOR_INK_FAINT,
+            spacing=4,
+            radius=1,
+            phase=(frame_count // 4, 0),
+        )
+        outline_color = COLOR_INK
+        interior_color = COLOR_PAPER
     else:
-        # Locked exit — dimmer
-        pygame.draw.rect(surface, (80, 80, 70), (ex + 4, ey + 4, CELL_SIZE - 8, CELL_SIZE - 8), border_radius=6)
-        pygame.draw.rect(surface, (100, 100, 85), (ex + 4, ey + 4, CELL_SIZE - 8, CELL_SIZE - 8), 2, border_radius=6)
-    
-    # Draw fish
-    for i, (fx, fy) in enumerate(game.fish):
-        cx = fx * CELL_SIZE + CELL_SIZE // 2
-        cy = fy * CELL_SIZE + CELL_SIZE // 2
-        color = COLOR_FISH if i % 2 == 0 else COLOR_FISH_ALT
-        # Diamond shape
-        bob = int(2 * np.sin(frame_count * 0.15 + i))
-        size = CELL_SIZE // 4
-        points = [
-            (cx, cy - size + bob),      # top
-            (cx + size, cy + bob),      # right
-            (cx, cy + size + bob),      # bottom
-            (cx - size, cy + bob),      # left
-        ]
-        pygame.draw.polygon(surface, color, points)
-        # Small shine
-        pygame.draw.circle(surface, (255, 255, 255), (cx - 2, cy - size + 3 + bob), 2)
-    
-    # Draw cat
-    cx = game.cat_x * CELL_SIZE
-    cy = game.cat_y * CELL_SIZE
-    pad = 6
-    
-    # Body
-    pygame.draw.rect(surface, COLOR_CAT, 
-                     (cx + pad, cy + pad + 4, CELL_SIZE - pad * 2, CELL_SIZE - pad * 2 - 2),
-                     border_radius=6)
-    
-    # Ears (triangles)
-    ear_w = 7
-    ear_h = 8
-    # Left ear
-    pygame.draw.polygon(surface, COLOR_CAT_EAR, [
-        (cx + pad + 3, cy + pad + 4),
-        (cx + pad + 3 + ear_w, cy + pad + 4),
-        (cx + pad + 3 + ear_w // 2, cy + pad + 4 - ear_h),
-    ])
-    # Right ear
-    pygame.draw.polygon(surface, COLOR_CAT_EAR, [
-        (cx + CELL_SIZE - pad - 3 - ear_w, cy + pad + 4),
-        (cx + CELL_SIZE - pad - 3, cy + pad + 4),
-        (cx + CELL_SIZE - pad - 3 - ear_w // 2, cy + pad + 4 - ear_h),
-    ])
-    
-    # Eyes
-    eye_y = cy + pad + 12
-    pygame.draw.circle(surface, COLOR_CAT_EYE, (cx + pad + 9, eye_y), 3)
-    pygame.draw.circle(surface, COLOR_CAT_EYE, (cx + CELL_SIZE - pad - 9, eye_y), 3)
-    # Eye shine
-    pygame.draw.circle(surface, (255, 255, 255), (cx + pad + 8, eye_y - 1), 1)
-    pygame.draw.circle(surface, (255, 255, 255), (cx + CELL_SIZE - pad - 10, eye_y - 1), 1)
-    
-    # Draw HUD bar at bottom (or top)
-    hud_h = 32
-    hud_y = WINDOW_H  # Below the game
-    # We'll draw it on top of the game area instead
-    hud_rect = pygame.Rect(0, 0, WINDOW_W, hud_h)
-    s = pygame.Surface((WINDOW_W, hud_h), pygame.SRCALPHA)
-    s.fill((*COLOR_SCORE_BG, 200))
-    surface.blit(s, (0, 0))
-    
-    font = pygame.font.SysFont("monospace", 16, bold=True)
-    
-    fish_text = font.render(f"Fish: {game.total_fish}", True, COLOR_FISH)
-    surface.blit(fish_text, (10, 7))
-    
-    score_text = font.render(f"Score: {game.score}", True, COLOR_TEXT)
-    surface.blit(score_text, (WINDOW_W // 2 - score_text.get_width() // 2, 7))
-    
-    level_text = font.render(f"Lvl {game.level}", True, COLOR_EXIT)
-    surface.blit(level_text, (WINDOW_W - level_text.get_width() - 10, 7))
-    
-    # Fish remaining indicator
-    if game.fish_remaining > 0:
-        rem_text = font.render(f"{game.fish_remaining} fish left", True, COLOR_FISH)
+        outline_color = COLOR_INK_MID
+        interior_color = COLOR_PAPER_DEEP
+
+    pygame.draw.line(surface, outline_color, (outer_rect.left, outer_rect.centery), (outer_rect.left, base_y), 2)
+    pygame.draw.line(surface, outline_color, (outer_rect.right, outer_rect.centery), (outer_rect.right, base_y), 2)
+    pygame.draw.arc(
+        surface,
+        outline_color,
+        pygame.Rect(outer_rect.left, outer_rect.top, outer_rect.width, outer_rect.width),
+        0,
+        math.pi,
+        2,
+    )
+    pygame.draw.line(surface, outline_color, (outer_rect.left - 2, base_y), (outer_rect.right + 2, base_y), 2)
+
+    pygame.draw.rect(
+        surface,
+        interior_color,
+        pygame.Rect(inner_rect.left, inner_rect.centery - 1, inner_rect.width, base_y - inner_rect.centery),
+    )
+    pygame.draw.arc(
+        surface,
+        interior_color,
+        pygame.Rect(inner_rect.left, inner_rect.top, inner_rect.width, inner_rect.width),
+        0,
+        math.pi,
+        max(5, inner_rect.width // 2),
+    )
+
+    if game.exit_open:
+        pygame.draw.circle(surface, COLOR_INK, (center_x, base_y - 11), 2)
+        pygame.draw.line(surface, COLOR_INK, (center_x, base_y - 9), (center_x, base_y - 6), 1)
     else:
-        rem_text = font.render("Find the exit!", True, COLOR_EXIT)
-    surface.blit(rem_text, (WINDOW_W // 2 - rem_text.get_width() // 2, WINDOW_H - 24))
+        lock_x, lock_y = center_x, base_y - 11
+        pygame.draw.arc(surface, COLOR_INK_MID, pygame.Rect(lock_x - 4, lock_y - 6, 8, 8), 0, math.pi, 1)
+        pygame.draw.rect(surface, COLOR_INK_MID, (lock_x - 4, lock_y - 2, 8, 7), 1)
+
+
+def draw_fish(surface, fish_x, fish_y, index, frame_count):
+    center_x = fish_x * CELL_SIZE + CELL_SIZE // 2
+    center_y = fish_y * CELL_SIZE + CELL_SIZE // 2
+    center_y += round(math.sin(frame_count * 0.16 + index * 1.7))
+
+    body_rect = pygame.Rect(center_x - 8, center_y - 5, 16, 10)
+    pygame.draw.ellipse(surface, COLOR_PANEL, body_rect)
+    pygame.draw.ellipse(surface, COLOR_INK, body_rect, 2)
+    draw_ellipse_dots(surface, body_rect.inflate(-4, -3), 0.35, COLOR_INK_MID, 4)
+
+    tail = [
+        (body_rect.left + 1, center_y),
+        (body_rect.left - 7, center_y - 6),
+        (body_rect.left - 7, center_y + 6),
+    ]
+    pygame.draw.polygon(surface, COLOR_PANEL, tail)
+    pygame.draw.lines(surface, COLOR_INK, True, tail, 2)
+    pygame.draw.circle(surface, COLOR_INK, (body_rect.right - 4, center_y - 1), 1)
+
+
+def draw_cat(surface, game, frame_count):
+    origin_x = game.cat_x * CELL_SIZE
+    origin_y = game.cat_y * CELL_SIZE
+    bob = 1 if (frame_count // 8) % 2 else 0
+
+    body_rect = pygame.Rect(origin_x + 9, origin_y + 19 + bob, 23, 15)
+    head_center = (origin_x + 21, origin_y + 16 + bob)
+    head_radius = 10
+
+    tail_shift = round(math.sin(frame_count * 0.12) * 2)
+    tail_rect = pygame.Rect(origin_x + 25, origin_y + 21 + tail_shift, 14, 13)
+    pygame.draw.arc(surface, COLOR_INK, tail_rect, -1.3, 1.5, 2)
+
+    pygame.draw.ellipse(surface, COLOR_PANEL, body_rect)
+    pygame.draw.ellipse(surface, COLOR_INK, body_rect, 2)
+    draw_ellipse_dots(surface, body_rect.inflate(-3, -3), 0.42, COLOR_INK_MID, 4)
+
+    pygame.draw.circle(surface, COLOR_PANEL, head_center, head_radius)
+    pygame.draw.circle(surface, COLOR_INK, head_center, head_radius, 2)
+
+    left_ear = [
+        (head_center[0] - 8, head_center[1] - 5),
+        (head_center[0] - 7, head_center[1] - 15),
+        (head_center[0] - 1, head_center[1] - 8),
+    ]
+    right_ear = [
+        (head_center[0] + 2, head_center[1] - 8),
+        (head_center[0] + 8, head_center[1] - 15),
+        (head_center[0] + 9, head_center[1] - 5),
+    ]
+
+    pygame.draw.polygon(surface, COLOR_PANEL, left_ear)
+    pygame.draw.lines(surface, COLOR_INK, True, left_ear, 2)
+    pygame.draw.polygon(surface, COLOR_PANEL, right_ear)
+    pygame.draw.lines(surface, COLOR_INK, True, right_ear, 2)
+
+    draw_ordered_dots(
+        surface,
+        pygame.Rect(head_center[0] - 7, head_center[1] - 5, 8, 9),
+        0.4,
+        color=COLOR_INK_MID,
+        spacing=3,
+        radius=1,
+    )
+
+    eye_y = head_center[1] - 1
+    pygame.draw.circle(surface, COLOR_INK, (head_center[0] - 4, eye_y), 1)
+    pygame.draw.circle(surface, COLOR_INK, (head_center[0] + 4, eye_y), 1)
+    pygame.draw.circle(surface, COLOR_INK, (head_center[0], eye_y + 4), 1)
+    pygame.draw.line(surface, COLOR_INK_MID, (head_center[0], eye_y + 5), (head_center[0] - 3, eye_y + 7), 1)
+    pygame.draw.line(surface, COLOR_INK_MID, (head_center[0], eye_y + 5), (head_center[0] + 3, eye_y + 7), 1)
+
+
+def draw_hud(surface, game):
+    panel_height = 38
+    panel = pygame.Surface((WINDOW_W, panel_height), pygame.SRCALPHA)
+    panel.fill((*COLOR_PANEL, 246))
+    surface.blit(panel, (0, 0))
+
+    pygame.draw.line(surface, COLOR_INK, (0, panel_height - 1), (WINDOW_W, panel_height - 1), 1)
+    draw_dotted_line(surface, COLOR_INK_FAINT, (0, panel_height - 5), (WINDOW_W, panel_height - 5), spacing=7)
+
+    small_font = get_font(12, bold=True)
+    value_font = get_font(14, bold=True)
+
+    label = small_font.render(f"CAT STUDY // {game.mode_label}", True, COLOR_INK_MID)
+    surface.blit(label, (10, 6))
+
+    level = value_font.render(f"LEVEL {game.level:02d}", True, COLOR_INK)
+    surface.blit(level, (10, 20))
+
+    score = value_font.render(f"SCORE {game.score:04d}", True, COLOR_INK)
+    surface.blit(score, (WINDOW_W // 2 - score.get_width() // 2, 12))
+
+    fish_label = value_font.render(f"FISH {game.total_fish:03d}", True, COLOR_INK)
+    surface.blit(fish_label, (WINDOW_W - fish_label.get_width() - 10, 12))
+
+
+def draw_status(surface, game):
+    status_font = get_font(13, bold=True)
+    message = f"COLLECT {game.fish_remaining} MORE" if game.fish_remaining > 0 else "THE DOOR IS OPEN"
+    rendered = status_font.render(message, True, COLOR_INK)
+
+    width = rendered.get_width() + 26 + NUM_FISH * 11
+    height = 28
+    x = WINDOW_W // 2 - width // 2
+    y = WINDOW_H - height - 9
+    rect = pygame.Rect(x, y, width, height)
+
+    pygame.draw.rect(surface, COLOR_PANEL, rect, border_radius=14)
+    pygame.draw.rect(surface, COLOR_INK, rect, 1, border_radius=14)
+    surface.blit(rendered, (x + 12, y + 7))
+
+    pip_start = x + rendered.get_width() + 21
+    collected_this_level = NUM_FISH - game.fish_remaining
+    for index in range(NUM_FISH):
+        pip_x = pip_start + index * 11
+        pip_y = y + height // 2
+        if index < collected_this_level:
+            pygame.draw.circle(surface, COLOR_INK, (pip_x, pip_y), 3)
+        else:
+            pygame.draw.circle(surface, COLOR_INK_MID, (pip_x, pip_y), 3, 1)
+
+
+def draw_game(surface, game, frame_count):
+    if game._background_surface is None:
+        game._background_surface = build_level_background(game)
+
+    surface.blit(game._background_surface, (0, 0))
+    draw_exit(surface, game, frame_count)
+
+    for index, (fish_x, fish_y) in enumerate(game.fish):
+        draw_fish(surface, fish_x, fish_y, index, frame_count)
+
+    draw_cat(surface, game, frame_count)
+    draw_hud(surface, game)
+    draw_status(surface, game)
 
 
 def capture_frame(surface):
-    """Capture the game surface as an 84x84 numpy array."""
-    # Get pixel data
-    frame = pygame.surfarray.array3d(surface)  # (W, H, 3)
-    frame = np.transpose(frame, (1, 0, 2))     # (H, W, 3)
-    
-    # Downscale to 84x84 using simple nearest-neighbor
-    h, w = frame.shape[:2]
-    indices_y = np.linspace(0, h - 1, CAPTURE_SIZE, dtype=int)
-    indices_x = np.linspace(0, w - 1, CAPTURE_SIZE, dtype=int)
-    frame_small = frame[np.ix_(indices_y, indices_x)]
-    
-    return frame_small
+    frame = pygame.surfarray.array3d(surface)
+    frame = np.transpose(frame, (1, 0, 2))
+
+    height, width = frame.shape[:2]
+    indices_y = np.linspace(0, height - 1, CAPTURE_SIZE, dtype=int)
+    indices_x = np.linspace(0, width - 1, CAPTURE_SIZE, dtype=int)
+    return frame[np.ix_(indices_y, indices_x)]
 
 
 # ---------------------------------------------------------------------------
@@ -317,36 +541,34 @@ class Recorder:
         self.data_dir = data_dir
         self.frames_dir = os.path.join(data_dir, "frames")
         os.makedirs(self.frames_dir, exist_ok=True)
-        
-        # Count existing frames to continue numbering
-        existing = [f for f in os.listdir(self.frames_dir) if f.endswith(".npy")]
+
+        existing = [name for name in os.listdir(self.frames_dir) if name.endswith(".npy")]
         self.frame_count = len(existing)
-        
+
         self.actions_file = os.path.join(data_dir, "actions.csv")
         if not os.path.exists(self.actions_file):
-            with open(self.actions_file, "w") as f:
-                f.write("frame_id,action\n")
-        
+            with open(self.actions_file, "w", encoding="utf-8") as file:
+                file.write("frame_id,action\n")
+
         print(f"Recorder ready. {self.frame_count} existing frames found.")
-    
+
     def record(self, frame, action):
-        """Save a frame-action pair."""
         frame_id = f"frame_{self.frame_count:06d}"
         np.save(os.path.join(self.frames_dir, f"{frame_id}.npy"), frame)
-        with open(self.actions_file, "a") as f:
-            f.write(f"{frame_id},{action}\n")
+        with open(self.actions_file, "a", encoding="utf-8") as file:
+            file.write(f"{frame_id},{action}\n")
         self.frame_count += 1
 
 
 # ---------------------------------------------------------------------------
-# AI PLAYER (loads trained model)
+# AI PLAYER
 # ---------------------------------------------------------------------------
 class AIPlayer:
     def __init__(self, model_path="cat_brain.pt"):
         try:
             import torch
             from model import CatCNN
-            
+
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             self.model = CatCNN(num_actions=NUM_ACTIONS).to(self.device)
             self.model.load_state_dict(torch.load(model_path, map_location=self.device))
@@ -360,113 +582,98 @@ class AIPlayer:
         except ImportError:
             print("ERROR: PyTorch not installed. Run: pip install torch")
             sys.exit(1)
-    
+
     def predict(self, frame):
-        """Given an 84x84x3 frame, return an action (0-3)."""
-        # Normalize and reshape for model
-        frame_tensor = self.torch.FloatTensor(frame).permute(2, 0, 1) / 255.0  # (3, 84, 84)
-        frame_tensor = frame_tensor.unsqueeze(0).to(self.device)  # (1, 3, 84, 84)
-        
+        frame_tensor = self.torch.FloatTensor(frame).permute(2, 0, 1) / 255.0
+        frame_tensor = frame_tensor.unsqueeze(0).to(self.device)
+
         with self.torch.no_grad():
             logits = self.model(frame_tensor)
-            action = logits.argmax(dim=1).item()
-        
-        return action
+            return logits.argmax(dim=1).item()
 
 
 # ---------------------------------------------------------------------------
 # MAIN LOOP
 # ---------------------------------------------------------------------------
 def main():
-    # Parse args
     ai_mode = "--ai" in sys.argv
     no_record = "--no-record" in sys.argv
     recording = not ai_mode and not no_record
-    
-    # Init pygame
+
     pygame.init()
     screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
-    pygame.display.set_caption("Cat Game — Collecting Fish!")
+    pygame.display.set_caption("Cat Study — Collect the Fish")
     clock = pygame.time.Clock()
-    
-    # Init game
+
     game = CatGame()
+    if ai_mode:
+        game.mode_label = "AI"
+    elif recording:
+        game.mode_label = "RECORDING"
+    else:
+        game.mode_label = "PLAY"
+
     frame_count = 0
-    
-    # Init recorder or AI
     recorder = Recorder() if recording else None
     ai_player = AIPlayer() if ai_mode else None
-    
+
     if recording:
-        print("\n  RECORDING MODE — Play the game! Your moves are being saved.")
-        print("  Arrow keys to move. Close window or press ESC to stop.\n")
+        print("\n  RECORDING MODE — Your moves are being saved.")
+        print("  Arrow keys or WASD to move. ESC to stop.\n")
     elif ai_mode:
         print("\n  AI MODE — Watching the trained model play.\n")
     else:
-        print("\n  PLAY MODE — No recording. Just vibes.\n")
-    
+        print("\n  PLAY MODE — No recording. Just quiet cat research.\n")
+
     last_move_time = 0
     running = True
-    
+
     while running:
         current_time = pygame.time.get_ticks()
-        
-        # --- Events ---
+
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
-            if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    running = False
-        
-        # --- Input ---
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
+                running = False
+
         action = None
-        
+
         if ai_mode:
-            # AI decides
             frame = capture_frame(screen)
             action = ai_player.predict(frame)
-            # Slow down so it's watchable
             pygame.time.wait(200)
-        
-        else:
-            # Human plays with held-key movement
-            if current_time - last_move_time >= MOVE_COOLDOWN:
-                keys = pygame.key.get_pressed()
-                if keys[pygame.K_UP] or keys[pygame.K_w]:
-                    action = ACTION_UP
-                elif keys[pygame.K_DOWN] or keys[pygame.K_s]:
-                    action = ACTION_DOWN
-                elif keys[pygame.K_LEFT] or keys[pygame.K_a]:
-                    action = ACTION_LEFT
-                elif keys[pygame.K_RIGHT] or keys[pygame.K_d]:
-                    action = ACTION_RIGHT
-        
-        # --- Update ---
+        elif current_time - last_move_time >= MOVE_COOLDOWN:
+            keys = pygame.key.get_pressed()
+            if keys[pygame.K_UP] or keys[pygame.K_w]:
+                action = ACTION_UP
+            elif keys[pygame.K_DOWN] or keys[pygame.K_s]:
+                action = ACTION_DOWN
+            elif keys[pygame.K_LEFT] or keys[pygame.K_a]:
+                action = ACTION_LEFT
+            elif keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+                action = ACTION_RIGHT
+
         if action is not None:
-            # Capture frame BEFORE the move (model sees state, picks action)
             if recording:
                 frame = capture_frame(screen)
-            
+
             result = game.move_cat(action)
             last_move_time = current_time
-            
-            # Record the frame-action pair
+
             if recording and result != "wall":
                 recorder.record(frame, action)
-        
-        # --- Draw ---
+
         draw_game(screen, game, frame_count)
         pygame.display.flip()
         frame_count += 1
         clock.tick(FPS)
-    
-    # Cleanup
+
     pygame.quit()
     if recorder:
         print(f"\nDone! Recorded {recorder.frame_count} frames total.")
         print(f"Data saved in: {recorder.data_dir}/")
-        print(f"\nNext step: python train.py")
+        print("\nNext step: python train.py")
 
 
 if __name__ == "__main__":
